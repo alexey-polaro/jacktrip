@@ -423,10 +423,42 @@ void UdpDataProtocol::processControlPacket(const char* buf)
 //*******************************************************************************
 int UdpDataProtocol::receivePacket(char* buf, const size_t n)
 {
-    int n_bytes = ::recv(mSocket, buf, int(n), 0);
+    // Use recvfrom (instead of plain recv) so we can observe the sender's
+    // address on every packet. This lets a hub-server worker detect when a
+    // client's external NAT port has changed mid-session (e.g. the home
+    // router rebinds the UDP mapping after a brief stall or another LAN host
+    // claims the same external port) and re-target its outgoing audio so the
+    // peer keeps receiving. Without this, the worker's mPeerAddr stays
+    // frozen on whatever port the first UDP packet came from and silently
+    // ships audio into a black hole after a NAT rebind. The cost over the
+    // previous plain recv() is one extra kernel argument; no measurable
+    // overhead on the audio fast path.
+    sockaddr_storage src_addr;
+    std::memset(&src_addr, 0, sizeof(src_addr));
+    socklen_t src_len = sizeof(src_addr);
+    int n_bytes       = ::recvfrom(mSocket, buf, int(n), 0,
+                                   reinterpret_cast<sockaddr*>(&src_addr), &src_len);
     if (n_bytes == mControlPacketSize) {
         processControlPacket(buf);
         return 0;
+    }
+
+    if (n_bytes > 0 && mRunMode == RECEIVER && mJackTrip != nullptr
+        && mJackTrip->getJackTripMode() == JackTrip::SERVERPINGSERVER) {
+        uint16_t observed_port = 0;
+        if (mIPv6 && src_addr.ss_family == AF_INET6) {
+            observed_port =
+                ntohs(reinterpret_cast<sockaddr_in6*>(&src_addr)->sin6_port);
+        } else if (!mIPv6 && src_addr.ss_family == AF_INET) {
+            observed_port =
+                ntohs(reinterpret_cast<sockaddr_in*>(&src_addr)->sin_port);
+        }
+        if (observed_port != 0 && observed_port != mPeerPort) {
+            cout << "UdpDataProtocol: peer NAT rebind detected (" << mPeerPort
+                 << " -> " << observed_port
+                 << "); re-targeting hub Sender/Receiver" << std::endl;
+            mJackTrip->updatePeerPortFromReceive(observed_port);
+        }
     }
     return n_bytes;
 }

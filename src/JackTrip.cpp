@@ -516,6 +516,27 @@ void JackTrip::setPeerAddress(const QString& PeerHostOrIP)
 }
 
 //*******************************************************************************
+void JackTrip::updatePeerPortFromReceive(uint16_t port)
+{
+    if (port == 0) {
+        return;
+    }
+    mSenderPeerPort   = port;
+    mReceiverPeerPort = port;
+    // mPeerAddr inside each UdpDataProtocol caches sin_port for the sendto
+    // fast path, so update both instances directly. Brief torn reads on the
+    // sender's 16-bit port field are benign (worst case: one packet to the
+    // stale port before the new value is observed). Rebinds happen at most
+    // a handful of times per session, not per audio frame.
+    if (mDataProtocolSender) {
+        mDataProtocolSender->setPeerPort(port);
+    }
+    if (mDataProtocolReceiver) {
+        mDataProtocolReceiver->setPeerPort(port);
+    }
+}
+
+//*******************************************************************************
 void JackTrip::appendProcessPluginToNetwork(QSharedPointer<ProcessPlugin>& plugin)
 {
     if (!plugin.isNull()) {
