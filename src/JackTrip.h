@@ -286,6 +286,13 @@ class JackTrip : public QObject
         mSenderPeerPort   = port;
         mReceiverPeerPort = port;
     }
+    /// \brief Re-target the active Sender/Receiver UdpDataProtocol instances
+    /// at a new peer UDP port. Called from UdpDataProtocol::receivePacket
+    /// when a hub-server worker detects that the client's external NAT
+    /// mapping has changed mid-session. Without this, the worker keeps
+    /// shipping audio to a stale NAT port and the peer hears silence even
+    /// though the inbound direction still works.
+    void updatePeerPortFromReceive(uint16_t port);
     void setPeerHandshakePort(int port) { mTcpServerPort = port; }
     void setUseAuth(bool auth) { mUseAuth = auth; }
     void setUsername(const QString& username) { mUsername = username; }
