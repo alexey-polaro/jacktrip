@@ -172,6 +172,10 @@ class UdpDataProtocol : public DataProtocol
      */
     socket_type bindSocket();
 
+    /** \brief True for a hub client, whose socket bindSocket() connects to the hub
+     */
+    bool connectedToPeer() const;
+
     /** \brief Setup QoS for the network socket/flow
      */
     bool setSocketQos(socket_type& sock_fd);
