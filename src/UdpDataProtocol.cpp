@@ -41,6 +41,7 @@
 
 #include <QHostInfo>
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -312,9 +313,31 @@ socket_type UdpDataProtocol::bindSocket()
         }
     }
 
+    // A hub client knows the hub's address and port from the TCP handshake.
+    // On a connected socket the kernel drops datagrams from anyone else.
+    if (connectedToPeer()) {
+        const sockaddr* peer    = mIPv6 ? reinterpret_cast<const sockaddr*>(&mPeerAddr6)
+                                        : reinterpret_cast<const sockaddr*>(&mPeerAddr);
+        const socklen_t peerLen = mIPv6 ? sizeof(mPeerAddr6) : sizeof(mPeerAddr);
+        if (::connect(sock_fd, peer, peerLen) < 0) {
+#if defined(_WIN32)
+            closesocket(sock_fd);
+#else
+            ::close(sock_fd);
+#endif
+            throw std::runtime_error("ERROR: UDP Socket Connect Error");
+        }
+    }
+
     // Return our file descriptor so the socket can be shared for a
     // full duplex connection.
     return sock_fd;
+}
+
+bool UdpDataProtocol::connectedToPeer() const
+{
+    return mJackTrip != nullptr
+           && mJackTrip->getJackTripMode() == JackTrip::CLIENTTOPINGSERVER;
 }
 
 bool UdpDataProtocol::setSocketQos(socket_type& sock_fd)
@@ -440,9 +463,12 @@ int UdpDataProtocol::receivePacket(char* buf, const size_t n)
                                    reinterpret_cast<sockaddr*>(&src_addr), &src_len);
     const bool hub_receiver = n_bytes > 0 && mRunMode == RECEIVER && mJackTrip != nullptr
                               && mJackTrip->getJackTripMode() == JackTrip::SERVERPINGSERVER;
+    // A hub client's socket is connected, but a datagram that arrived between
+    // bind() and connect() is still queued: the hub's port is checked as well.
+    const bool hub_client  = n_bytes > 0 && connectedToPeer();
     uint16_t observed_port = 0;
-    if (hub_receiver) {
-        // The socket is not connected, so any host can send to it. Only the
+    if (hub_receiver || hub_client) {
+        // A hub's socket is not connected, so any host can send to it. Only the
         // peer's address may feed audio, stop the session or move its port.
         if (mIPv6 && src_addr.ss_family == AF_INET6) {
             const auto* src = reinterpret_cast<sockaddr_in6*>(&src_addr);
@@ -458,6 +484,9 @@ int UdpDataProtocol::receivePacket(char* buf, const size_t n)
             }
             observed_port = ntohs(src->sin_port);
         } else {
+            return 0;
+        }
+        if (hub_client && observed_port != mPeerPort) {
             return 0;
         }
     }
@@ -497,7 +526,10 @@ functions. DWORD n_bytes; WSABUF buffer; int error; buffer.len = n; buffer.buf =
     return (int)n_bytes;
 #else*/
     int n_bytes;
-    if (mIPv6) {
+    if (connectedToPeer()) {
+        // macOS refuses sendto() with an address on a connected socket.
+        n_bytes = ::send(mSocket, buf, int(n), 0);
+    } else if (mIPv6) {
         n_bytes = ::sendto(mSocket, buf, int(n), 0, (struct sockaddr*)&mPeerAddr6,
                            sizeof(mPeerAddr6));
     } else {
@@ -707,8 +739,9 @@ void UdpDataProtocol::run()
         full_redundant_packet      = new int8_t[0x10000];  // max UDP datagram size
         full_redundant_packet_size = 0;
         // This blocks waiting for the first packet. receivePacket gives 0 for
-        // a control packet or a packet from another host: keep waiting.
-        while (full_redundant_packet_size == 0) {
+        // a control packet or a packet from another host, and an error when a
+        // connected socket reports a refused packet: keep waiting.
+        while (full_redundant_packet_size <= 0) {
             while (!datagramAvailable()) {
                 if (mStopped) {
                     delete[] full_redundant_packet;
@@ -827,6 +860,8 @@ void UdpDataProtocol::run()
         timeout.tv_nsec = 10000000;
 #endif
         int waitTime = 0;
+        // When a packet last arrived or the wait was last reported.
+        [[maybe_unused]] auto lastTick = std::chrono::steady_clock::now();
 #endif // MANUAL_POLL
 
         if (gVerboseFlag) std::cout << "step 8" << std::endl;
@@ -885,15 +920,19 @@ void UdpDataProtocol::run()
 #else
             int n = kevent(kq, &change, 1, &event, 1, &timeout);
 #endif
-            if (n > 0) {
+            const bool received = n > 0 && receivePacket(reinterpret_cast<char *>(full_redundant_packet), full_redundant_packet_size) > 0;
+            const auto now = std::chrono::steady_clock::now();
+            if (received) {
                 waitTime = 0;
-                if (receivePacket(reinterpret_cast<char *>(full_redundant_packet), full_redundant_packet_size) > 0) {
-                    receivePacketRedundancy(full_redundant_packet, full_redundant_packet_size,
-                                            full_packet_size, current_seq_num, last_seq_num,
-                                            newer_seq_num);
-                }
-            } else {
+                lastTick = now;
+                receivePacketRedundancy(full_redundant_packet, full_redundant_packet_size,
+                                        full_packet_size, current_seq_num, last_seq_num,
+                                        newer_seq_num);
+            } else if (n <= 0 || now - lastTick >= std::chrono::milliseconds(10)) {
+                // Waking up for a dropped packet, or for a connected socket's
+                // refused send, is not the peer being alive: the wait goes on.
                 waitTime += 10;
+                lastTick = now;
                 emit signalWaitingTooLong(waitTime);
             }
 #endif
