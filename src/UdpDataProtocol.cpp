@@ -438,21 +438,36 @@ int UdpDataProtocol::receivePacket(char* buf, const size_t n)
     socklen_t src_len = sizeof(src_addr);
     int n_bytes       = ::recvfrom(mSocket, buf, int(n), 0,
                                    reinterpret_cast<sockaddr*>(&src_addr), &src_len);
+    const bool hub_receiver = n_bytes > 0 && mRunMode == RECEIVER && mJackTrip != nullptr
+                              && mJackTrip->getJackTripMode() == JackTrip::SERVERPINGSERVER;
+    uint16_t observed_port = 0;
+    if (hub_receiver) {
+        // The socket is not connected, so any host can send to it. Only the
+        // peer's address may feed audio, stop the session or move its port.
+        if (mIPv6 && src_addr.ss_family == AF_INET6) {
+            const auto* src = reinterpret_cast<sockaddr_in6*>(&src_addr);
+            if (std::memcmp(&src->sin6_addr, &mPeerAddr6.sin6_addr, sizeof(in6_addr))
+                != 0) {
+                return 0;
+            }
+            observed_port = ntohs(src->sin6_port);
+        } else if (!mIPv6 && src_addr.ss_family == AF_INET) {
+            const auto* src = reinterpret_cast<sockaddr_in*>(&src_addr);
+            if (src->sin_addr.s_addr != mPeerAddr.sin_addr.s_addr) {
+                return 0;
+            }
+            observed_port = ntohs(src->sin_port);
+        } else {
+            return 0;
+        }
+    }
+
     if (n_bytes == mControlPacketSize) {
         processControlPacket(buf);
         return 0;
     }
 
-    if (n_bytes > 0 && mRunMode == RECEIVER && mJackTrip != nullptr
-        && mJackTrip->getJackTripMode() == JackTrip::SERVERPINGSERVER) {
-        uint16_t observed_port = 0;
-        if (mIPv6 && src_addr.ss_family == AF_INET6) {
-            observed_port =
-                ntohs(reinterpret_cast<sockaddr_in6*>(&src_addr)->sin6_port);
-        } else if (!mIPv6 && src_addr.ss_family == AF_INET) {
-            observed_port =
-                ntohs(reinterpret_cast<sockaddr_in*>(&src_addr)->sin_port);
-        }
+    if (hub_receiver) {
         if (observed_port != 0 && observed_port != mPeerPort) {
             cout << "UdpDataProtocol: peer NAT rebind detected (" << mPeerPort
                  << " -> " << observed_port
@@ -689,16 +704,22 @@ void UdpDataProtocol::run()
             std::cout << "    UdpDataProtocol:run" << mRunMode
                       << " before !UdpSocket.hasPendingDatagrams()" << std::endl;
         std::cout << "Waiting for Peer..." << std::endl;
-        // This blocks waiting for the first packet
-        while (!datagramAvailable()) {
-            if (mStopped) { return; }
-            QThread::msleep(100);
-            if (gVerboseFlag) std::cout << "100ms  " << std::flush;
+        full_redundant_packet      = new int8_t[0x10000];  // max UDP datagram size
+        full_redundant_packet_size = 0;
+        // This blocks waiting for the first packet. receivePacket gives 0 for
+        // a control packet or a packet from another host: keep waiting.
+        while (full_redundant_packet_size == 0) {
+            while (!datagramAvailable()) {
+                if (mStopped) {
+                    delete[] full_redundant_packet;
+                    return;
+                }
+                QThread::msleep(100);
+                if (gVerboseFlag) std::cout << "100ms  " << std::flush;
+            }
+            full_redundant_packet_size =
+                receivePacket(reinterpret_cast<char*>(full_redundant_packet), 0x10000);
         }
-        full_redundant_packet_size = 0x10000;  // max UDP datagram size
-        full_redundant_packet      = new int8_t[full_redundant_packet_size];
-        full_redundant_packet_size = receivePacket(
-            reinterpret_cast<char*>(full_redundant_packet), full_redundant_packet_size);
         // Validate peer-supplied header fields before trusting any derived sizes.
         if (!mJackTrip->validatePeerHeader(full_redundant_packet, full_redundant_packet_size)) {
             std::cerr << "ERROR: Peer header validation failed; dropping connection." << endl;

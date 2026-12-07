@@ -271,23 +271,32 @@ void JackTripWorker::receivedFirstPacketUDP()
         // Check if something has interrupted the process.
         return;
     }
+    // Only the host that made the TCP handshake may claim this slot; drop
+    // packets from anyone else and keep waiting.
+    const QHostAddress client(mClientAddress);
+    QHostAddress sender;
+    quint16 port = 0;
+    QByteArray full_packet;
+    bool fromClient = false;
+    while (!fromClient && mUdpSockTemp.hasPendingDatagrams()) {
+        full_packet.resize(qMax<qint64>(mUdpSockTemp.pendingDatagramSize(), 0));
+        mUdpSockTemp.readDatagram(full_packet.data(), full_packet.size(), &sender, &port);
+        fromClient = client.isEqual(sender, QHostAddress::ConvertV4MappedToIPv4);
+    }
+    if (!fromClient) {
+        return;
+    }
     mTimeoutTimer.stop();
+    mUdpSockTemp.close();  // close the socket
 
     // Set our jacktrip parameters from the received header data.
-    quint16 port;
-    int packet_size = mUdpSockTemp.pendingDatagramSize();
-    if (packet_size < static_cast<int>(sizeof(DefaultHeaderStruct))) {
-        cerr << "JackTripWorker: first UDP packet too small (" << packet_size
+    if (full_packet.size() < static_cast<int>(sizeof(DefaultHeaderStruct))) {
+        cerr << "JackTripWorker: first UDP packet too small (" << full_packet.size()
              << " bytes); ignoring." << endl;
-        mUdpSockTemp.close();
         mSpawning = false;
         mUdpHubListener->releaseThread(mID);
         return;
     }
-    QScopedArrayPointer<int8_t> full_packet(new int8_t[packet_size]);
-    mUdpSockTemp.readDatagram(reinterpret_cast<char*>(full_packet.get()), packet_size,
-                              nullptr, &port);
-    mUdpSockTemp.close();  // close the socket
 
     // Alert the hub listener of the actual client port for incoming packets.
     // This will remove any old worker objects, and will set the client port member
@@ -295,7 +304,7 @@ void JackTripWorker::receivedFirstPacketUDP()
     mUdpHubListener->releaseDuplicateThreads(this, port);
 
     // Process peer settings and configure channels
-    processPeerSettings(full_packet.get());
+    processPeerSettings(reinterpret_cast<int8_t*>(full_packet.data()));
 }
 
 //*******************************************************************************

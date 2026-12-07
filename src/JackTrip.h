@@ -757,6 +757,7 @@ class JackTrip : public QObject
     AudioInterface::audioBitResolutionT mAudioBitResolution;  ///< Audio Bit Resolutions
     bool mLoopBack;
     QString mPeerAddress;  ///< Peer Address to use in jacktripModeT::CLIENT Mode
+    QHostAddress mHubClientAddress;  ///< Host allowed to open a hub worker's UDP stream
 
     /// Pointer to Abstract Type DataProtocol that sends packets
     DataProtocol* mDataProtocolSender;
