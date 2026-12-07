@@ -1138,27 +1138,37 @@ void JackTrip::connectionSecured()
 
 void JackTrip::receivedFirstPacketUDP()
 {
-    // Stop our timer.
+    QHostAddress peerHostAddress;
+    uint16_t peer_port;
+
     {
         QMutexLocker lock(&mTimerMutex);
         if (!mAwaitingUdp) {
             return;
         }
+        // A hub worker takes its peer from the first packet of the host that
+        // made the TCP handshake; packets from anyone else are dropped.
+        bool fromClient = false;
+        while (!fromClient && mUdpSockTemp.hasPendingDatagrams()) {
+            // IPv6 addition from fyfe
+            // Get the datagram size to avoid problems with IPv6
+            QByteArray datagram(qMax<qint64>(mUdpSockTemp.pendingDatagramSize(), 0),
+                                Qt::Uninitialized);
+            // set client address
+            mUdpSockTemp.readDatagram(datagram.data(), datagram.size(), &peerHostAddress,
+                                      &peer_port);
+            fromClient = mHubClientAddress.isNull()
+                         || mHubClientAddress.isEqual(
+                             peerHostAddress, QHostAddress::ConvertV4MappedToIPv4);
+        }
+        if (!fromClient) {
+            return;
+        }
+        // Stop our timer.
         mAwaitingUdp = false;
         mTimeoutTimer.stop();
     }
-
-    QHostAddress peerHostAddress;
-    uint16_t peer_port;
-
-    // IPv6 addition from fyfe
-    // Get the datagram size to avoid problems with IPv6
-    qint64 datagramSize = mUdpSockTemp.pendingDatagramSize();
-    char* buf           = new char[datagramSize];
-    // set client address
-    mUdpSockTemp.readDatagram(buf, datagramSize, &peerHostAddress, &peer_port);
     mUdpSockTemp.close();  // close the socket
-    delete[] buf;
     // Check for mapped IPv4->IPv6 addresses that look like ::ffff:x.x.x.x
     if (peerHostAddress.protocol() == QAbstractSocket::IPv6Protocol) {
         bool mappedIPv4;
@@ -1368,6 +1378,9 @@ void JackTrip::clientStart()
 //*******************************************************************************
 int JackTrip::serverStart(bool timeout, int udpTimeout)  // udpTimeout unused
 {
+    // A hub worker is given its client's address from the TCP handshake.
+    mHubClientAddress = mJackTripMode == SERVERPINGSERVER ? QHostAddress(mPeerAddress)
+                                                          : QHostAddress();
     // Set the peer address
     if (!mPeerAddress.isEmpty()) {
         if (gVerboseFlag)
